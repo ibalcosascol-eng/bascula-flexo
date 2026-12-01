@@ -5,12 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Báscula de la flexo · Sistema QR</title>
 <!--
-  Ventanita de la báscula de la flexo · Flexibles El Rey SAS · v2 · 30 de noviembre de 2026 (v2: solo pesos en kg, del control independiente) (registro 26: CAM-068 y CAM-071; SISTEMA QR v0.18.1).
+  Ventanita de la báscula de la flexo · Flexibles El Rey SAS · v3 · 30 de noviembre de 2026 (v2: solo pesos en kg, del control independiente; v3: suelta el puerto completo antes de cerrarse, «Conectar» no abre un segundo lector y la X también suelta el puerto — falla vista en planta el 30-nov: la segunda lectura no abría hasta desconectar la báscula) (registro 26: CAM-068 y CAM-071; SISTEMA QR v0.18.1).
   Por qué existe: Chrome no deja usar el puerto serial dentro del marco de Apps Script («Access to the feature "serial" is disallowed by permissions policy»).
   Esta página se publica FUERA de Google (sitio estático con https) y la abre el botón «Leer báscula» de la pestaña Flexografía del portal LOG.
   Qué hace: lee la báscula BBG por el puerto serial (Port 1, 9600 baudios, 8 bits, sin paridad, 1 de parada, sin control de flujo; la báscula manda
   sin parar líneas como «US,GS,+  72.96kg»), toma UNA lectura estable y la devuelve a la pestaña que la abrió (postMessage), y se cierra sola.
-  Lectura estable (CRITERIO, sin manual de la báscula): una línea que empiece por «ST» (PROBABLE: estable), o 5 lecturas seguidas con el mismo peso
+  Lectura estable (CRITERIO, sin manual de la báscula): una línea que empiece por «ST» (CONFIRMADO en planta el 30-nov-2026: la báscula manda «US,NT,…» mientras se mueve y «ST,NT,…» quieta), o 5 lecturas seguidas con el mismo peso
   (±0,01 kg) durante al menos 1 segundo. Pesos en cero o negativos no se mandan.
   No guarda nada, no lleva claves ni datos de la empresa, no habla con ningún servidor: solo con la báscula y con la ventana que la abrió.
 -->
@@ -47,7 +47,7 @@ button.pri{background:#1F7A4D;color:#fff;border-color:#1F7A4D;font-weight:bold}
   var CONF = { baudRate: 9600, dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none' };   // CAM-068
   var REPETIDAS = 5, MS_MIN = 1000, TOL = 0.01;
   var $ = function (i) { return document.getElementById(i); };
-  var puerto = null, lector = null, enviado = false, ultimo = null, serie = [];
+  var puerto = null, lector = null, leyendo = false, cerrando = null, enviado = false, ultimo = null, serie = [];
 
   function estado(t, c) { var e = $('estado'); e.textContent = t; e.className = c || ''; }
   function mostrar(kg) { $('peso').firstChild.nodeValue = kg === null ? '—' : String(kg.toFixed(2)).replace('.', ','); }
@@ -61,17 +61,33 @@ button.pri{background:#1F7A4D;color:#fff;border-color:#1F7A4D;font-weight:bold}
     var kg = Number(m[4].replace(',', '.')) * (m[3] === '-' ? -1 : 1);
     return { estado: (m[1] || '').toUpperCase(), kg: kg };
   }
+  /** v3: suelta el puerto COMPLETO y en orden, esperando cada paso: cancelar la lectura → soltar el lector → cerrar el puerto.
+   *  La v2 cerraba sin soltar el lector: Windows dejaba el puerto ocupado y la siguiente lectura fallaba hasta desconectar la báscula
+   *  (prueba en planta, 30-nov-2026, PC-Operacion2). Siempre termina bien (cada paso traga su error) y se puede llamar varias veces. */
   function cerrarPuerto() {
-    try { if (lector) lector.cancel(); } catch (e) { /* nada */ }
-    setTimeout(function () { try { if (puerto) puerto.close(); } catch (e) { /* nada */ } }, 100);
+    if (cerrando) return cerrando;
+    var l = lector, p = puerto;
+    cerrando = Promise.resolve()
+      .then(function () { if (l) return l.cancel().catch(function () { /* nada */ }); })
+      .then(function () { if (l) { try { l.releaseLock(); } catch (e) { /* nada */ } } if (lector === l) lector = null; leyendo = false; })
+      .then(function () { if (p) return p.close().catch(function () { /* nada */ }); })
+      .then(function () { if (puerto === p) puerto = null; cerrando = null; });
+    return cerrando;
+  }
+  /** v3: primero suelta el puerto y DESPUÉS cierra la ventana; si Chrome no la deja cerrar, lo dice. */
+  function cerrarVentana(texto) {
+    return cerrarPuerto().then(function () {
+      try { window.close(); } catch (e) { /* nada */ }
+      setTimeout(function () { estado(texto + ' Ya puede cerrar esta ventana.', 'bien'); }, 700);
+    });
   }
   function enviar(kg, como) {
     if (enviado) return; enviado = true;
     try { window.opener.postMessage({ tipo: 'FLEXO_PESO', id: ID, kg: Math.round(kg * 100) / 100, como: como }, ORIGEN); }
     catch (e) { enviado = false; estado('No se pudo devolver el peso a la app: ' + e.message, 'mal'); return; }
-    estado('Peso enviado: ' + String(kg.toFixed(2)).replace('.', ',') + ' kg. Esta ventana se cierra.', 'bien');
-    cerrarPuerto();
-    setTimeout(function () { window.close(); }, 1200);
+    var t = 'Peso enviado: ' + String(kg.toFixed(2)).replace('.', ',') + ' kg.';
+    estado(t + ' Esta ventana se cierra.', 'bien'); $('conectar').hidden = true; $('usar').hidden = true;
+    setTimeout(function () { cerrarVentana(t); }, 500);
   }
   function alLeer(x, linea) {
     $('linea').textContent = linea;
@@ -87,32 +103,43 @@ button.pri{background:#1F7A4D;color:#fff;border-color:#1F7A4D;font-weight:bold}
     estado('Esperando que el peso quede quieto…');
   }
   function leer() {
-    estado('Leyendo la báscula…');
-    var dec = new TextDecoder(), resto = '';
-    lector = puerto.readable.getReader();
+    if (leyendo) { estado('Leyendo la báscula…'); return; }   // v3: «Conectar» con la lectura ya abierta no pide otro lector (error «locked to a reader»)
+    leyendo = true; estado('Leyendo la báscula…');
+    var dec = new TextDecoder(), resto = '', l;
+    try { l = lector = puerto.readable.getReader(); } catch (e) { leyendo = false; throw e; }
     (function paso() {
-      lector.read().then(function (r) {
+      l.read().then(function (r) {
         if (r.done || enviado) return;
         resto += dec.decode(r.value, { stream: true });
         var partes = resto.split(/\r\n|\r|\n/); resto = partes.pop();
-        partes.forEach(function (l) { if (l.trim() && !enviado) alLeer(leerLinea(l), l.trim()); });
+        partes.forEach(function (x) { if (x.trim() && !enviado) alLeer(leerLinea(x), x.trim()); });
         if (resto.length > 200) resto = '';
         paso();
-      }).catch(function (e) { if (!enviado) estado('Se cortó la lectura: ' + e.message, 'mal'); });
+      }).catch(function (e) {
+        if (enviado || cerrando) return;
+        estado('Se cortó la lectura: ' + e.message + '. Toque «Conectar la báscula».', 'mal'); $('conectar').hidden = false;
+        cerrarPuerto();
+      });
     })();
   }
   function abrir(p) {
-    puerto = p;
-    return p.open(CONF).catch(function (e) { if (!/already open/i.test(e.message)) throw e; }).then(leer)
-      .catch(function (e) { estado('No se pudo abrir el puerto: ' + e.message + '. Revise el cable y que ninguna otra ventana esté usando la báscula.', 'mal'); $('conectar').hidden = false; });
+    if (puerto === p && leyendo) { estado('Leyendo la báscula…'); return Promise.resolve(); }   // v3: ya está abierto y leyendo
+    var antes = (puerto && puerto !== p) || cerrando ? cerrarPuerto() : Promise.resolve();
+    return antes.then(function () { puerto = p; return p.open(CONF).catch(function (e) { if (!/already open/i.test(e.message)) throw e; }); })
+      .then(leer)
+      .catch(function (e) {
+        estado('No se pudo abrir el puerto: ' + e.message + '. Desconecte y vuelva a conectar el cable de la báscula y toque «Conectar la báscula».', 'mal');
+        $('conectar').hidden = false;
+      });
   }
   function conectar() {
-    navigator.serial.requestPort().then(abrir).catch(function (e) { estado('No se escogió el puerto (' + e.message + '). Escoja «Port 1» o el de la báscula.', 'mal'); });
+    navigator.serial.requestPort().then(abrir).catch(function (e) { estado('No se escogió el puerto (' + e.message + '). Escoja el puerto de la báscula.', 'mal'); });
   }
 
-  $('cancelar').onclick = function () { cerrarPuerto(); window.close(); };
+  $('cancelar').onclick = function () { cerrarPuerto().then(function () { window.close(); }); };
   $('usar').onclick = function () { if (ultimo > 0) enviar(ultimo, 'TOMADO A MANO EN LA VENTANITA'); };
   $('conectar').onclick = conectar;
+  window.addEventListener('pagehide', function () { cerrarPuerto(); });   // v3: si la cierran con la X, también suelta el puerto
 
   if (!window.opener || !ID || !origenValido(ORIGEN)) { estado('Esta ventana se abre desde el botón «Leer báscula» de la pestaña Flexografía del Sistema QR.', 'mal'); return; }
   if (!('serial' in navigator)) { estado('Este navegador no puede leer la báscula. Use Google Chrome.', 'mal'); return; }
@@ -120,7 +147,7 @@ button.pri{background:#1F7A4D;color:#fff;border-color:#1F7A4D;font-weight:bold}
   navigator.serial.getPorts().then(function (ps) {
     if (ps.length === 1) return abrir(ps[0]);
     $('conectar').hidden = false;
-    estado(ps.length ? 'Hay varios puertos: toque «Conectar la báscula» y escoja el de la báscula.' : 'Primera vez en este computador: toque «Conectar la báscula» y escoja «Port 1».');
+    estado(ps.length ? 'Hay varios puertos: toque «Conectar la báscula» y escoja el de la báscula.' : 'Primera vez en este computador: toque «Conectar la báscula» y escoja el puerto de la báscula.');
   });
 })();
 </script>
