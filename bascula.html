@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Báscula de la flexo · Sistema QR</title>
+<!--
+  Ventanita de la báscula de la flexo · Flexibles El Rey SAS · v2 · 30 de noviembre de 2026 (v2: solo pesos en kg, del control independiente) (registro 26: CAM-068 y CAM-071; SISTEMA QR v0.18.1).
+  Por qué existe: Chrome no deja usar el puerto serial dentro del marco de Apps Script («Access to the feature "serial" is disallowed by permissions policy»).
+  Esta página se publica FUERA de Google (sitio estático con https) y la abre el botón «Leer báscula» de la pestaña Flexografía del portal LOG.
+  Qué hace: lee la báscula BBG por el puerto serial (Port 1, 9600 baudios, 8 bits, sin paridad, 1 de parada, sin control de flujo; la báscula manda
+  sin parar líneas como «US,GS,+  72.96kg»), toma UNA lectura estable y la devuelve a la pestaña que la abrió (postMessage), y se cierra sola.
+  Lectura estable (CRITERIO, sin manual de la báscula): una línea que empiece por «ST» (PROBABLE: estable), o 5 lecturas seguidas con el mismo peso
+  (±0,01 kg) durante al menos 1 segundo. Pesos en cero o negativos no se mandan.
+  No guarda nada, no lleva claves ni datos de la empresa, no habla con ningún servidor: solo con la báscula y con la ventana que la abrió.
+-->
+<style>
+body{font-family:Arial,Helvetica,sans-serif;margin:0;background:#f3f6f4;color:#14251d}
+main{padding:16px;display:grid;gap:12px}
+h1{font-size:18px;margin:0;color:#13365c}
+#peso{font-size:56px;font-weight:900;text-align:right;background:#fff;border:3px solid #14251d;border-radius:10px;padding:8px 14px;font-variant-numeric:tabular-nums}
+#peso small{font-size:22px;margin-left:6px}
+#estado{font-size:16px;min-height:22px}
+#estado.mal{color:#C62828;font-weight:bold}#estado.bien{color:#1F7A4D;font-weight:bold}
+button{min-height:52px;font-size:18px;padding:0 16px;border-radius:8px;border:2px solid #14251d;background:#fff}
+button.pri{background:#1F7A4D;color:#fff;border-color:#1F7A4D;font-weight:bold}
+.fila{display:flex;gap:8px;flex-wrap:wrap}
+#linea{font-family:monospace;font-size:12px;color:#5a6b80;min-height:16px}
+</style>
+</head>
+<body>
+<main>
+  <h1>Báscula de la flexo</h1>
+  <div id="peso">—<small>kg</small></div>
+  <div id="linea"></div>
+  <div id="estado">Abriendo…</div>
+  <div class="fila">
+    <button class="pri" id="conectar" hidden>Conectar la báscula</button>
+    <button id="usar" hidden>Usar el peso que se ve</button>
+    <button id="cancelar">Cancelar</button>
+  </div>
+</main>
+<script>
+(function () {
+  'use strict';
+  var q = new URLSearchParams(location.search), ID = q.get('id') || '', ORIGEN = q.get('origen') || '';
+  var CONF = { baudRate: 9600, dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none' };   // CAM-068
+  var REPETIDAS = 5, MS_MIN = 1000, TOL = 0.01;
+  var $ = function (i) { return document.getElementById(i); };
+  var puerto = null, lector = null, enviado = false, ultimo = null, serie = [];
+
+  function estado(t, c) { var e = $('estado'); e.textContent = t; e.className = c || ''; }
+  function mostrar(kg) { $('peso').firstChild.nodeValue = kg === null ? '—' : String(kg.toFixed(2)).replace('.', ','); }
+  /** El origen de la pestaña que abrió esta ventana: la app del Sistema QR (marco de Apps Script en googleusercontent.com). */
+  function origenValido(o) { return /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.googleusercontent\.com$/i.test(o); }
+  /** «US,GS,+  72.96kg» → {estado:'US', kg:72.96}. null si la línea no trae peso. */
+  function leerLinea(l) {
+    var m = String(l).match(/^\s*([A-Z]{2})?\s*,?\s*([A-Z]{2})?\s*,?\s*([+-])?\s*(\d+[.,]\d+)\s*(kg)?/i);
+    if (!m) return null;
+    if (!m[5]) return { estado: 'UNIDAD', kg: NaN };   // v2: solo se toman pesos en kg (si la báscula está en lb u otra unidad, no se manda nada)
+    var kg = Number(m[4].replace(',', '.')) * (m[3] === '-' ? -1 : 1);
+    return { estado: (m[1] || '').toUpperCase(), kg: kg };
+  }
+  function cerrarPuerto() {
+    try { if (lector) lector.cancel(); } catch (e) { /* nada */ }
+    setTimeout(function () { try { if (puerto) puerto.close(); } catch (e) { /* nada */ } }, 100);
+  }
+  function enviar(kg, como) {
+    if (enviado) return; enviado = true;
+    try { window.opener.postMessage({ tipo: 'FLEXO_PESO', id: ID, kg: Math.round(kg * 100) / 100, como: como }, ORIGEN); }
+    catch (e) { enviado = false; estado('No se pudo devolver el peso a la app: ' + e.message, 'mal'); return; }
+    estado('Peso enviado: ' + String(kg.toFixed(2)).replace('.', ',') + ' kg. Esta ventana se cierra.', 'bien');
+    cerrarPuerto();
+    setTimeout(function () { window.close(); }, 1200);
+  }
+  function alLeer(x, linea) {
+    $('linea').textContent = linea;
+    if (!x) return;
+    if (x.estado === 'UNIDAD') { serie = []; $('usar').hidden = true; estado('La báscula no está mandando kilos (kg): póngala en kg.', 'mal'); return; }
+    mostrar(x.kg); ultimo = x.kg; $('usar').hidden = !(x.kg > 0);
+    if (!(x.kg > 0)) { serie = []; estado('Esperando un peso mayor que cero…'); return; }
+    if (x.estado === 'ST') return enviar(x.kg, 'ESTABLE (ST)');
+    var ahora = Date.now();
+    if (serie.length && Math.abs(serie[0].kg - x.kg) > TOL) serie = [];
+    serie.push({ kg: x.kg, t: ahora });
+    if (serie.length >= REPETIDAS && ahora - serie[0].t >= MS_MIN) return enviar(x.kg, 'REPETIDA ' + serie.length + ' VECES');
+    estado('Esperando que el peso quede quieto…');
+  }
+  function leer() {
+    estado('Leyendo la báscula…');
+    var dec = new TextDecoder(), resto = '';
+    lector = puerto.readable.getReader();
+    (function paso() {
+      lector.read().then(function (r) {
+        if (r.done || enviado) return;
+        resto += dec.decode(r.value, { stream: true });
+        var partes = resto.split(/\r\n|\r|\n/); resto = partes.pop();
+        partes.forEach(function (l) { if (l.trim() && !enviado) alLeer(leerLinea(l), l.trim()); });
+        if (resto.length > 200) resto = '';
+        paso();
+      }).catch(function (e) { if (!enviado) estado('Se cortó la lectura: ' + e.message, 'mal'); });
+    })();
+  }
+  function abrir(p) {
+    puerto = p;
+    return p.open(CONF).catch(function (e) { if (!/already open/i.test(e.message)) throw e; }).then(leer)
+      .catch(function (e) { estado('No se pudo abrir el puerto: ' + e.message + '. Revise el cable y que ninguna otra ventana esté usando la báscula.', 'mal'); $('conectar').hidden = false; });
+  }
+  function conectar() {
+    navigator.serial.requestPort().then(abrir).catch(function (e) { estado('No se escogió el puerto (' + e.message + '). Escoja «Port 1» o el de la báscula.', 'mal'); });
+  }
+
+  $('cancelar').onclick = function () { cerrarPuerto(); window.close(); };
+  $('usar').onclick = function () { if (ultimo > 0) enviar(ultimo, 'TOMADO A MANO EN LA VENTANITA'); };
+  $('conectar').onclick = conectar;
+
+  if (!window.opener || !ID || !origenValido(ORIGEN)) { estado('Esta ventana se abre desde el botón «Leer báscula» de la pestaña Flexografía del Sistema QR.', 'mal'); return; }
+  if (!('serial' in navigator)) { estado('Este navegador no puede leer la báscula. Use Google Chrome.', 'mal'); return; }
+  // La primera vez Chrome pide escoger el puerto (con un clic); después recuerda el permiso de esta página y abre solo.
+  navigator.serial.getPorts().then(function (ps) {
+    if (ps.length === 1) return abrir(ps[0]);
+    $('conectar').hidden = false;
+    estado(ps.length ? 'Hay varios puertos: toque «Conectar la báscula» y escoja el de la báscula.' : 'Primera vez en este computador: toque «Conectar la báscula» y escoja «Port 1».');
+  });
+})();
+</script>
+</body>
+</html>
